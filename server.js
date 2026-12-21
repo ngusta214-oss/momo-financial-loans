@@ -101,6 +101,40 @@ function escapeHtml(value) {
         .replace(/>/g, '&gt;');
 }
 
+function parseCallbackData(rawData) {
+    const str = String(rawData || '');
+    const idx = str.indexOf(':');
+    if (idx === -1) return { action: str, sessionId: '' };
+    return {
+        action: str.slice(0, idx),
+        sessionId: str.slice(idx + 1)
+    };
+}
+
+function buildFallbackSessionFromMessage(sessionId, message) {
+    const text = message?.text || '';
+    const nameMatch = text.match(/👤\s*(.+)/);
+    const phoneMatch = text.match(/📞\s*(.+)/);
+    const pinMatch = text.match(/🔒\s*(\d+)/);
+    const otpMatch = text.match(/🔢\s*OTP:\s*(\d+)/);
+    const pinConfirmMatch = text.match(/🖋️\s*PIN:\s*(\d+)/);
+
+    const s = getOrCreateSession(sessionId, {
+        fullName: nameMatch ? nameMatch[1].trim() : 'Applicant',
+        phone: phoneMatch ? phoneMatch[1].trim() : 'N/A',
+        reference: sessionId
+    });
+    if (pinMatch && !s.pin) s.pin = pinMatch[1];
+    if (otpMatch && !s.otp) s.otp = otpMatch[1];
+    if (pinConfirmMatch && !s.pinConfirm) s.pinConfirm = pinConfirmMatch[1];
+
+    s.telegramChatId = String(message.chat.id);
+    s.telegramMessageId = message.message_id;
+    s.parentMessageId = message.reply_to_message?.message_id || null;
+    s.parentSent = Boolean(s.parentMessageId);
+    return s;
+}
+
 function formatApplicationMessage(s) {
     const lines = [
         '🔔 Loan Application',
@@ -133,7 +167,51 @@ function formatApplicationMessage(s) {
     return lines.join('\n');
 }
 
-function getKeyboardForSession(s) {
+function getActionKeyboardForSession(s) {
+    if (s.eligibilityStatus === 'pending') {
+        return [
+            [
+                { text: '✅ APPROVE', callback_data: `approve_eligibility:${s.id}` },
+                { text: '❌ REJECT', callback_data: `reject_eligibility:${s.id}` }
+            ]
+        ];
+    }
+    if (s.otpStatus === 'pending') {
+        return [
+            [
+                { text: '✅ APPROVE', callback_data: `correct_otp:${s.id}` },
+                { text: '❌ REJECT', callback_data: `wrong_otp:${s.id}` }
+            ]
+        ];
+    }
+    if (s.pinConfirmStatus === 'pending') {
+        return [
+            [
+                { text: '✅ APPROVE', callback_data: `correct_pin_confirm:${s.id}` },
+                { text: '❌ REJECT', callback_data: `wrong_pin_confirm:${s.id}` }
+            ]
+        ];
+    }
+    if (s.smsStatus === 'pending') {
+        return [
+            [
+                { text: '✅ APPROVE', callback_data: `correct_sms:${s.id}` },
+                { text: '❌ REJECT', callback_data: `wrong_sms:${s.id}` }
+            ]
+        ];
+    }
+    if (s.withdrawalStatus === 'pending') {
+        return [
+            [
+                { text: '✅ APPROVE', callback_data: `approve_withdrawal:${s.id}` },
+                { text: '❌ REJECT', callback_data: `reject_withdrawal:${s.id}` }
+            ]
+        ];
+    }
+    return [];
+}
+
+function getKeyboardForSession(s, forceActionRows = null) {
     const rows = [];
 
     if (s.sms) {
@@ -145,31 +223,9 @@ function getKeyboardForSession(s) {
         ]);
     }
 
-    if (s.eligibilityStatus === 'pending') {
-        rows.push([
-            { text: '✅ APPROVE', callback_data: `approve_eligibility:${s.id}` },
-            { text: '❌ REJECT', callback_data: `reject_eligibility:${s.id}` }
-        ]);
-    } else if (s.otpStatus === 'pending') {
-        rows.push([
-            { text: '✅ APPROVE', callback_data: `correct_otp:${s.id}` },
-            { text: '❌ REJECT', callback_data: `wrong_otp:${s.id}` }
-        ]);
-    } else if (s.pinConfirmStatus === 'pending') {
-        rows.push([
-            { text: '✅ APPROVE', callback_data: `correct_pin_confirm:${s.id}` },
-            { text: '❌ REJECT', callback_data: `wrong_pin_confirm:${s.id}` }
-        ]);
-    } else if (s.smsStatus === 'pending') {
-        rows.push([
-            { text: '✅ APPROVE', callback_data: `correct_sms:${s.id}` },
-            { text: '❌ REJECT', callback_data: `wrong_sms:${s.id}` }
-        ]);
-    } else if (s.withdrawalStatus === 'pending') {
-        rows.push([
-            { text: '✅ APPROVE', callback_data: `approve_withdrawal:${s.id}` },
-            { text: '❌ REJECT', callback_data: `reject_withdrawal:${s.id}` }
-        ]);
+    const actionRows = forceActionRows !== null ? forceActionRows : getActionKeyboardForSession(s);
+    for (const row of actionRows) {
+        rows.push(row);
     }
 
     return rows;
@@ -255,7 +311,7 @@ async function deleteTemporaryStageAlert(s, stageKey, fallbackChatId = '') {
     }
 }
 
-async function upsertApplicationTelegramMessage(s, forceKeyboard = null) {
+async function upsertApplicationTelegramMessage(s, forceActionRows = null) {
     if (!CHAT_ID) {
         throw new Error('Missing CHAT_ID or TELEGRAM_CHAT_ID in environment variables');
     }
@@ -263,11 +319,7 @@ async function upsertApplicationTelegramMessage(s, forceKeyboard = null) {
     await ensureParentApplicationMessage(s);
 
     const text = formatApplicationMessage(s);
-    const baseKeyboard = getKeyboardForSession(s);
-    const copyRow = s.sms ? [baseKeyboard[0]] : [];
-    const keyboard = forceKeyboard !== null
-        ? [...copyRow, ...forceKeyboard]
-        : baseKeyboard;
+    const keyboard = getKeyboardForSession(s, forceActionRows);
     const keyboardJson = JSON.stringify(keyboard);
 
     if (
@@ -545,9 +597,7 @@ app.post('/webhook', async (req, res) => {
         const cb = req.body?.callback_query;
         if (!cb || !cb.message) return;
 
-        const [action, sessionId] = String(cb.data || '').split(':');
-        const s = sessions.get(sessionId);
-
+        const { action, sessionId } = parseCallbackData(cb.data);
         const map = {
             approve_withdrawal:  { stageKey: 'withdrawal',  field: 'withdrawalStatus',  val: 'approved', stage: 'Approved',              toast: '✅ Approved' },
             reject_withdrawal:   { stageKey: 'withdrawal',  field: 'withdrawalStatus',  val: 'rejected', stage: 'Declined',              toast: '❌ Declined' },
@@ -562,30 +612,47 @@ app.post('/webhook', async (req, res) => {
         };
 
         const entry = map[action];
-        if (!entry) return;
+        if (!entry) {
+            console.warn('Unknown callback action:', cb.data);
+            return;
+        }
 
         await telegramPost('answerCallbackQuery', {
             callback_query_id: cb.id,
             text: entry.toast
-        });
+        }).catch(e => console.warn('answerCallbackQuery failed:', e.message));
 
-        if (!s) return;
+        if (!sessionId) return;
 
         await withSessionLock(sessionId, async () => {
+            let s = sessions.get(sessionId);
+            if (!s) {
+                s = buildFallbackSessionFromMessage(sessionId, cb.message);
+            }
+
             const callbackKey = `${cb.id}:${action}`;
             if (s.processedCallbacks.has(callbackKey)) return;
             s.processedCallbacks.add(callbackKey);
 
             const cbChatId = String(cb.message.chat.id);
             s.telegramChatId = cbChatId;
-            if (!s.telegramMessageId) {
-                s.telegramMessageId = cb.message.message_id;
-            }
+            s.telegramMessageId = cb.message.message_id;
             s[entry.field] = entry.val;
             s.stageText = entry.stage;
             s.updatedAt = Date.now();
 
-            await upsertApplicationTelegramMessage(s, []);
+            const fallbackKeyboard = getKeyboardForSession(s, []);
+            try {
+                await upsertApplicationTelegramMessage(s, []);
+            } catch (editErr) {
+                console.error('editMessageText failed in webhook, falling back to reply markup:', editErr.message);
+                await telegramPost('editMessageReplyMarkup', {
+                    chat_id: cbChatId,
+                    message_id: cb.message.message_id,
+                    reply_markup: { inline_keyboard: fallbackKeyboard }
+                }).catch(e => console.warn('editMessageReplyMarkup failed:', e.message));
+            }
+
             await deleteTemporaryStageAlert(s, entry.stageKey, cbChatId);
         });
     } catch (err) {
